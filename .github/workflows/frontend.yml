@@ -1,0 +1,142 @@
+# Frontend pipeline: lint and build on every change; on main it also creates the Amplify app if it
+# does not exist yet (Terraform) and publishes the build to it, so no manual step is needed.
+# GitHub only runs workflows from .github/workflows/ at the top of the repository.
+#
+# Settings > Secrets and variables > Actions:
+#   secrets   AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY  an AWS user with Amplify + S3 (state bucket) permissions
+#             TF_STATE_BUCKET                            S3 bucket holding the Terraform state (terraform/README.md)
+#   variable  BACKEND_DOMAIN                             web_domain output of the backend Terraform, e.g. 13-203-51-67.sslip.io
+#   variable  AWS_REGION (optional, default ap-south-1)
+name: Deploy frontend
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-frontend
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION || 'ap-south-1' }}
+
+jobs:
+  build:
+    name: Lint and build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist
+          path: dist
+          retention-days: 7
+
+  deploy:
+    name: Create Amplify app if needed, then publish
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    defaults:
+      run:
+        working-directory: terraform
+    env:
+      TF_IN_AUTOMATION: "1"
+      TF_VAR_region: ${{ vars.AWS_REGION || 'ap-south-1' }}
+      TF_VAR_backend_domain: ${{ vars.BACKEND_DOMAIN }}
+    steps:
+      - name: Check the deploy settings are set
+        id: ready
+        working-directory: .
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          TF_STATE_BUCKET: ${{ secrets.TF_STATE_BUCKET }}
+          BACKEND_DOMAIN: ${{ vars.BACKEND_DOMAIN }}
+        run: |
+          missing=""
+          for name in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY TF_STATE_BUCKET BACKEND_DOMAIN; do
+            [ -n "${!name}" ] || missing="$missing $name"
+          done
+          if [ -n "$missing" ]; then
+            echo "::notice::Deploy skipped: add these first:$missing (see terraform/README.md)."
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+        if: steps.ready.outputs.ok == 'true'
+      - uses: actions/download-artifact@v4
+        if: steps.ready.outputs.ok == 'true'
+        with:
+          name: frontend-dist
+          path: dist
+      - uses: aws-actions/configure-aws-credentials@v4
+        if: steps.ready.outputs.ok == 'true'
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+      - uses: hashicorp/setup-terraform@v3
+        if: steps.ready.outputs.ok == 'true'
+        with:
+          terraform_wrapper: false
+
+      - name: Terraform init (state in S3)
+        if: steps.ready.outputs.ok == 'true'
+        run: |
+          terraform init -input=false \
+            -backend-config="bucket=${{ secrets.TF_STATE_BUCKET }}" \
+            -backend-config="key=frontend/terraform.tfstate" \
+            -backend-config="region=$AWS_REGION"
+
+      - name: Adopt an existing Amplify app (made by hand before the pipeline)
+        if: steps.ready.outputs.ok == 'true'
+        run: |
+          if [ -z "$(terraform state list)" ]; then
+            app=$(aws amplify list-apps --query "apps[?name=='impactmesh-frontend'].appId | [0]" --output text)
+            if [ -n "$app" ] && [ "$app" != "None" ]; then
+              echo "Using the existing Amplify app $app"
+              terraform import -input=false aws_amplify_app.site "$app"
+              terraform import -input=false aws_amplify_branch.main "$app/main" || true
+            fi
+          fi
+
+      - name: Terraform apply (creates the app and branch if they do not exist)
+        if: steps.ready.outputs.ok == 'true'
+        run: terraform apply -input=false -auto-approve
+
+      - name: Publish the build to Amplify and wait
+        if: steps.ready.outputs.ok == 'true'
+        run: |
+          app=$(terraform output -raw app_id)
+          branch=$(terraform output -raw branch)
+          url=$(terraform output -raw app_url)
+          (cd ../dist && zip -qr ../site.zip .)
+          dep=$(aws amplify create-deployment --app-id "$app" --branch-name "$branch" --output json)
+          job=$(echo "$dep" | jq -r .jobId)
+          curl -fsS -H "Content-Type: application/zip" -T ../site.zip "$(echo "$dep" | jq -r .zipUploadUrl)"
+          aws amplify start-deployment --app-id "$app" --branch-name "$branch" --job-id "$job" > /dev/null
+          for _ in $(seq 1 60); do
+            status=$(aws amplify get-job --app-id "$app" --branch-name "$branch" --job-id "$job" \
+              --query job.summary.status --output text)
+            case "$status" in SUCCEED|FAILED|CANCELLED) break ;; esac
+            sleep 5
+          done
+          echo "Amplify job $job: $status"
+          [ "$status" = "SUCCEED" ] || exit 1
+          echo "Published: $url" | tee -a "$GITHUB_STEP_SUMMARY"

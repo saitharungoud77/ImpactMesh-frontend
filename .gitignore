@@ -1,0 +1,50 @@
+# Frontend: packages, build output, local settings
+node_modules/
+dist/
+dist-ssr/
+.env
+.env.*
+!.env.example
+*.local
+
+# Logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Editors / OS
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+*.suo
+*.sw?
+
+# Terraform: providers, state (holds secrets) and your own variable values
+terraform/.terraform/
+terraform/*.tfstate
+terraform/*.tfstate.*
+terraform/terraform.tfvars
+terraform/crash.log
+
+# --- From the former shared repo root ---
+# Each part has its own ignore file: backend/.gitignore and frontend/.gitignore.
+# This one only keeps secrets and personal settings out of git, wherever they are.
+.env
+.env.*
+!.env.example
+*.local
+.claude/settings.local.json
+
+# Editors / OS
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+
+# Tool caches, wherever a tool happened to run (e.g. pytest started in frontend/)
+.pytest_cache/
+.ruff_cache/
+__pycache__/
